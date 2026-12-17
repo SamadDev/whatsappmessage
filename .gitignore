@@ -1,0 +1,7 @@
+.env
+results.csv
+optouts.txt
+contacts.csv
+.venv/
+__pycache__/
+dashboard.db

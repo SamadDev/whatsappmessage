@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp Campaigns</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><span class="logo">✆</span> Campaigns</div>
+  <nav>
+    <button data-tab="overview" class="active"><span>◧</span> Overview</button>
+    <button data-tab="design"><span>✎</span> 1. Design message</button>
+    <button data-tab="leads"><span>☰</span> 2. Leads</button>
+    <button data-tab="send"><span>➤</span> 3. Send</button>
+    <button data-tab="history"><span>◷</span> History</button>
+  </nav>
+  <div id="modeBadge" class="mode"></div>
+</aside>
+
+<main>
+  <!-- ======================================================= OVERVIEW -->
+  <section id="tab-overview" class="tab active">
+    <h1>Overview</h1>
+    <div id="demoNotice" class="notice hidden">
+      <b>Demo mode.</b> No WhatsApp credentials found in <code>.env</code>, so messages are simulated and
+      nothing is really sent. Add your token, phone number ID and business account ID to go live.
+    </div>
+    <div class="cards">
+      <div class="card stat"><div class="label">Leads</div><div class="value" id="sLeads">–</div></div>
+      <div class="card stat"><div class="label">Can be messaged (opted in)</div><div class="value" id="sReach">–</div></div>
+      <div class="card stat"><div class="label">Opted out</div><div class="value" id="sOut">–</div></div>
+      <div class="card stat"><div class="label">Sent in last 24h</div><div class="value"><span id="sSent">–</span><small> / <span id="sLimit">–</span></small></div>
+        <div class="meter"><div id="sMeter"></div></div></div>
+    </div>
+    <div class="card">
+      <h2>How it works</h2>
+      <ol class="steps">
+        <li><b>Design your message.</b> Write it, preview it, and submit it to WhatsApp for approval (usually minutes).</li>
+        <li><b>Add your leads.</b> Import a CSV or paste numbers. Only leads marked <i>opted in</i> will be messaged.</li>
+        <li><b>Send.</b> Pick the approved message and the audience, check the preview, and press send. Progress shows live.</li>
+      </ol>
+      <p class="muted">Stay unblocked: message only people who agreed, keep under your daily limit, and always offer a way to opt out.</p>
+    </div>
+    <div class="card">
+      <h2>Recent campaigns</h2>
+      <div id="recent"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================= DESIGN -->
+  <section id="tab-design" class="tab">
+    <h1>Design message</h1>
+    <div class="split">
+      <div class="card">
+        <div class="row">
+          <label>Template name<input id="tName" placeholder="summer_offer" autocomplete="off"></label>
+          <label>Category
+            <select id="tCategory">
+              <option value="MARKETING">Marketing (offers, news)</option>
+              <option value="UTILITY">Utility (updates, reminders)</option>
+            </select>
+          </label>
+          <label>Language
+            <select id="tLang">
+              <option value="en_US">English (US)</option><option value="en_GB">English (UK)</option>
+              <option value="ar">Arabic</option><option value="fa">Persian</option>
+              <option value="ur">Urdu</option><option value="hi">Hindi</option>
+              <option value="tr">Turkish</option><option value="fr">French</option>
+              <option value="es">Spanish</option><option value="de">German</option>
+              <option value="pt_BR">Portuguese (BR)</option><option value="ru">Russian</option>
+            </select>
+          </label>
+        </div>
+        <label>Header <span class="opt">optional, max 60</span><input id="tHeader" maxlength="60" placeholder="🌞 Summer sale"></label>
+        <label>Message body
+          <div class="toolbar">
+            <button type="button" data-wrap="*" title="Bold"><b>B</b></button>
+            <button type="button" data-wrap="_" title="Italic"><i>I</i></button>
+            <button type="button" data-wrap="~" title="Strikethrough"><s>S</s></button>
+            <button type="button" id="addVar" class="accent-text">+ Personalise ({{n}})</button>
+            <span class="count" id="bodyCount">0 / 1024</span>
+          </div>
+          <textarea id="tBody" rows="7" maxlength="1024" placeholder="Hi {{1}}, this week only: {{2}} off everything in store. See you soon!"></textarea>
+        </label>
+        <div id="sampleBox" class="samples hidden">
+          <div class="sub">Sample values (shown to WhatsApp reviewers and in the preview)</div>
+          <div id="samples"></div>
+        </div>
+        <label>Footer <span class="opt">optional, max 60</span><input id="tFooter" maxlength="60" value="Reply STOP to unsubscribe"></label>
+        <div class="row">
+          <label>Quick-reply buttons <span class="opt">comma-separated, max 3</span><input id="tQuick" placeholder="Interested, Stop promotions"></label>
+        </div>
+        <div class="row">
+          <label>Link button text <span class="opt">optional</span><input id="tUrlText" maxlength="25" placeholder="Shop now"></label>
+          <label>Link URL<input id="tUrl" placeholder="https://example.com"></label>
+        </div>
+        <div class="actions">
+          <button class="primary" id="submitTpl">Submit for approval</button>
+          <span id="tplMsg" class="msg"></span>
+        </div>
+      </div>
+
+      <div class="phone-wrap">
+        <div class="phone">
+          <div class="phone-top"><span class="avatar">B</span><div><b>Your Business</b><small>business account</small></div></div>
+          <div class="chat"><div id="preview"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Your templates</h2><button class="ghost" id="reloadTpl">↻ Refresh status</button></div>
+      <div id="tplList"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================= LEADS -->
+  <section id="tab-leads" class="tab">
+    <h1>Leads</h1>
+    <div class="split even">
+      <div class="card">
+        <h2>Import leads</h2>
+        <p class="muted small">Upload a CSV with a <code>phone</code> column (optional: <code>name</code>, <code>tag</code>, <code>opted_in</code>),
+          or paste one lead per line: <code>+447700900123, Bob</code></p>
+        <input type="file" id="impFile" accept=".csv,.txt">
+        <textarea id="impText" rows="4" placeholder="+15550102030, Alice&#10;+447700900123, Bob"></textarea>
+        <div class="row">
+          <label>Tag / list name<input id="impTag" placeholder="e.g. expo_2026"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="impConsent"> These people agreed to receive WhatsApp messages from me</label>
+        <div class="actions"><button class="primary" id="impBtn">Import</button><span id="impMsg" class="msg"></span></div>
+      </div>
+      <div class="card">
+        <h2>Add one lead</h2>
+        <div class="row">
+          <label>Phone (with country code)<input id="addPhone" placeholder="+44 7700 900123"></label>
+          <label>Name<input id="addName" placeholder="Bob Smith"></label>
+        </div>
+        <label>Tag / list name<input id="addTag" placeholder="optional"></label>
+        <label class="check"><input type="checkbox" id="addConsent"> This person agreed to receive WhatsApp messages</label>
+        <div class="actions"><button class="primary" id="addBtn">Add lead</button><span id="addMsg" class="msg"></span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Find leads <span class="muted" id="leadCount"></span></h2>
+        <div class="filters">
+          <input id="leadSearch" placeholder="Search name, number or tag…">
+          <select id="leadTag"><option value="">All lists</option></select>
+        </div>
+      </div>
+      <div class="bulk">
+        <span id="selCount">0 selected</span>
+        <button class="ghost" id="bulkOptIn">Mark opted in</button>
+        <button class="ghost" id="bulkOptOut">Mark opted out</button>
+        <button class="ghost danger" id="bulkDelete">Delete</button>
+        <button class="primary small" id="sendSelected">Send to selected ➤</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th><input type="checkbox" id="selAll"></th><th>Phone</th><th>Name</th><th>List</th><th>Status</th><th></th></tr></thead>
+          <tbody id="leadRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================= SEND -->
+  <section id="tab-send" class="tab">
+    <h1>Send campaign</h1>
+    <div class="split">
+      <div>
+        <div class="card">
+          <h2><span class="stepnum">1</span> Message</h2>
+          <select id="sTemplate"></select>
+          <p class="muted small" id="sTplHint"></p>
+          <div id="mapBox"></div>
+        </div>
+        <div class="card">
+          <h2><span class="stepnum">2</span> Who gets it</h2>
+          <label class="radio"><input type="radio" name="aud" value="all" checked> All opted-in leads</label>
+          <label class="radio"><input type="radio" name="aud" value="tag"> A list: <select id="sTag"></select></label>
+          <label class="radio"><input type="radio" name="aud" value="selected"> Leads I selected <span class="muted" id="sSelCount">(0)</span></label>
+          <label class="check"><input type="checkbox" id="sSkip" checked> Skip leads who already received this message</label>
+        </div>
+        <div class="card">
+          <h2><span class="stepnum">3</span> Options</h2>
+          <div class="row">
+            <label>Max messages this run <span class="opt">0 = no cap</span><input id="sLimitIn" type="number" min="0" value="0"></label>
+            <label>Speed (messages / second)<input id="sRate" type="number" min="0.2" max="20" step="0.5" value="5"></label>
+          </div>
+          <div class="actions">
+            <button class="ghost" id="previewBtn">Check recipients</button>
+            <button class="primary" id="sendBtn" disabled>Send now</button>
+          </div>
+          <div id="previewOut"></div>
+        </div>
+      </div>
+      <div>
+        <div class="card" id="progressCard">
+          <h2>Live progress</h2>
+          <div id="progress" class="muted">No campaign sending right now.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================= HISTORY -->
+  <section id="tab-history" class="tab">
+    <h1>History</h1>
+    <div class="card"><div id="campList"></div></div>
+    <div class="card hidden" id="campDetail"></div>
+  </section>
+</main>
+
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
