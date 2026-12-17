@@ -12,6 +12,8 @@ async function api(path, opts = {}) {
   }
   const r = await fetch(path, init);
   const data = await r.json().catch(() => ({}));
+  if (data.login) showGate("login");
+  if (data.setup) showGate("setup");
   if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
   return data;
 }
@@ -78,6 +80,8 @@ async function loadStatus() {
   badge.className = "mode " + (STATUS.demo ? "demo" : "live");
   badge.textContent = STATUS.demo ? "● DEMO mode: nothing is really sent" : `● LIVE · number ${STATUS.phone_id}`;
   $("#demoNotice").classList.toggle("hidden", !STATUS.demo);
+  $("#storageNotice").classList.toggle("hidden", STATUS.storage !== "temporary");
+  $("#logoutBtn").classList.toggle("hidden", !STATUS.auth);
   return STATUS;
 }
 
@@ -351,7 +355,7 @@ async function loadSend() {
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
   $("#sTplHint").textContent = approved.length ? "" : "Design a message and wait for WhatsApp to approve it first.";
   onTemplateChange();
-  pollProgress();
+  if (!driving) loadProgress();
 }
 
 function onTemplateChange() {
@@ -420,39 +424,69 @@ $("#sendBtn").addEventListener("click", async () => {
     const r = await api("/api/campaigns", { json: d });
     toast(`Sending to ${r.total}…`);
     $("#sendBtn").disabled = true;
-    pollProgress();
+    drive(r.id);
   } catch (e) { toast(e.message); }
 });
 
-let pollTimer;
-async function pollProgress(id) {
-  clearTimeout(pollTimer);
-  const s = await api("/api/status");
-  const cid = s.running || id;
-  if (!cid) {
-    const last = (await api("/api/campaigns"))[0];
-    if (last) renderProgress(await api(`/api/campaigns/${last.id}`), false);
-    return;
+// The browser drives sending: each /step call sends for a few seconds, then we call again.
+// (Serverless hosts like Vercel can't run a background job, so keep this tab open while sending.)
+let driving = null;
+async function drive(cid) {
+  if (driving === cid) return;
+  driving = cid;
+  try {
+    while (driving === cid) {
+      const c = await api(`/api/campaigns/${cid}/step`, { method: "POST" });
+      renderProgress(c);
+      if (c.status !== "sending") break;
+    }
+  } catch (e) {
+    toast("Sending paused: " + e.message);
+  } finally {
+    if (driving === cid) driving = null;
+    loadProgress();
+    loadStatus();
   }
-  const c = await api(`/api/campaigns/${cid}`);
-  renderProgress(c, !!s.running);
-  if (s.running) pollTimer = setTimeout(() => pollProgress(cid), 1200);
-  else { loadStatus(); if (currentTab === "overview") loadOverview(); }
 }
 
-function renderProgress(c, live) {
+window.addEventListener("beforeunload", (e) => {
+  if (driving) { e.preventDefault(); e.returnValue = ""; }
+});
+
+async function loadProgress() {
+  const s = await api("/api/status");
+  const id = s.active || (await api("/api/campaigns"))[0]?.id;
+  if (id) renderProgress(await api(`/api/campaigns/${id}`));
+}
+
+function renderProgress(c) {
   const done = c.sent + c.failed;
   const pct = c.total ? Math.round((done / c.total) * 100) : 0;
+  const live = driving === c.id;
+  let btns = "";
+  if (live) btns = `<button class="ghost danger" id="stopBtn">■ Stop</button>`;
+  else if (c.status === "sending" || c.status === "paused")
+    btns = `<button class="ghost danger" id="stopBtn">■ Stop</button> <button class="primary small" id="resumeBtn">▶ ${c.status === "paused" ? "Resume" : "Continue sending"}</button>`;
   $("#progress").innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
       <div><b>${esc(c.template)}</b> ${campStatusPill(c.status)} ${c.demo ? '<span class="pill amber">demo</span>' : ""}</div>
-      ${live ? `<button class="ghost danger" id="stopBtn">■ Stop</button>` : ""}
+      <div>${btns}</div>
     </div>
     <div class="progress-bar"><div style="width:${pct}%"></div></div>
-    <div class="muted small">${done} of ${c.total} · <b style="color:var(--accent)">${c.sent} sent</b> · <b style="color:var(--danger)">${c.failed} failed</b></div>
+    <div class="muted small">${done} of ${c.total} · <b style="color:var(--accent)">${c.sent} sent</b> · <b style="color:var(--danger)">${c.failed} failed</b>${c.queued ? ` · ${c.queued} waiting` : ""}</div>
+    ${live ? '<div class="msg ok" style="margin-top:6px">Sending… keep this tab open until it finishes.</div>' : ""}
+    ${!live && c.status === "sending" ? '<div class="msg err" style="margin-top:6px">Paused because the page was closed. Press Continue sending to finish.</div>' : ""}
     ${c.note ? `<div class="msg ${c.status === "done" ? "ok" : "err"}" style="margin-top:6px">${esc(c.note)}</div>` : ""}
     <div class="feed">${c.messages.slice(0, 50).map(msgLine).join("")}</div>`;
-  $("#stopBtn")?.addEventListener("click", () => api(`/api/campaigns/${c.id}/stop`, { method: "POST" }).then(() => toast("Stopping…")));
+  $("#stopBtn")?.addEventListener("click", async () => {
+    driving = null;
+    renderProgress(await api(`/api/campaigns/${c.id}/stop`, { method: "POST" }));
+    toast("Stopped");
+  });
+  $("#resumeBtn")?.addEventListener("click", async () => {
+    if (c.status === "paused") await api(`/api/campaigns/${c.id}/resume`, { method: "POST" });
+    drive(c.id);
+  });
 }
 
 function msgLine(m) {
@@ -499,6 +533,37 @@ async function openCampaign(id) {
 }
 
 // ===================================================================== start
-renderPreview();
-loadOverview();
-pollProgress();
+// ===================================================================== login
+function showGate(kind) {
+  $("#gate").classList.remove("hidden");
+  $("#gateLogin").classList.toggle("hidden", kind !== "login");
+  $("#gateSetup").classList.toggle("hidden", kind !== "setup");
+  if (kind === "login") setTimeout(() => $("#loginPass").focus(), 50);
+}
+
+$("#loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/login", { json: { password: $("#loginPass").value } });
+    $("#loginPass").value = "";
+    $("#gate").classList.add("hidden");
+    start();
+  } catch (err) { $("#loginMsg").textContent = err.message; }
+});
+
+$("#logoutBtn").addEventListener("click", async () => {
+  await api("/api/logout", { method: "POST" });
+  showGate("login");
+});
+
+function start() {
+  renderPreview();
+  loadOverview();
+}
+
+(async () => {
+  const s = await api("/api/session");
+  if (s.setup_needed) return showGate("setup");
+  if (!s.logged_in) return showGate("login");
+  start();
+})();

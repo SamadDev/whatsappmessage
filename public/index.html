@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WhatsApp Campaigns</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <aside class="sidebar">
@@ -17,6 +17,7 @@
     <button data-tab="history"><span>◷</span> History</button>
   </nav>
   <div id="modeBadge" class="mode"></div>
+  <button id="logoutBtn" class="logout hidden">Log out</button>
 </aside>
 
 <main>
@@ -24,8 +25,13 @@
   <section id="tab-overview" class="tab active">
     <h1>Overview</h1>
     <div id="demoNotice" class="notice hidden">
-      <b>Demo mode.</b> No WhatsApp credentials found in <code>.env</code>, so messages are simulated and
-      nothing is really sent. Add your token, phone number ID and business account ID to go live.
+      <b>Demo mode.</b> No WhatsApp credentials are set, so messages are simulated and nothing is really sent.
+      Add <code>WA_ACCESS_TOKEN</code>, <code>WA_PHONE_NUMBER_ID</code> and <code>WA_BUSINESS_ACCOUNT_ID</code>
+      (in <code>.env</code> locally, or in Vercel → Settings → Environment Variables) to go live.
+    </div>
+    <div id="storageNotice" class="notice hidden">
+      <b>Your data is temporary.</b> No database is connected, so leads and history are lost whenever Vercel restarts the server.
+      In Vercel open your project → <b>Storage</b> → <b>Create Database</b> → <b>Neon (Postgres)</b>, connect it to this project, then redeploy.
     </div>
     <div class="cards">
       <div class="card stat"><div class="label">Leads</div><div class="value" id="sLeads">–</div></div>
@@ -217,6 +223,22 @@
 </main>
 
 <div id="toast"></div>
-<script src="/static/app.js"></script>
+
+<div id="gate" class="gate hidden">
+  <form class="gate-box" id="loginForm">
+    <div class="brand dark"><span class="logo">✆</span> Campaigns</div>
+    <div id="gateLogin">
+      <label>Password<input type="password" id="loginPass" autocomplete="current-password" autofocus></label>
+      <button class="primary" type="submit" style="width:100%">Log in</button>
+      <div id="loginMsg" class="msg err" style="margin-top:8px"></div>
+    </div>
+    <div id="gateSetup" class="hidden">
+      <p><b>One more step to secure your dashboard.</b></p>
+      <p class="muted">In Vercel open this project → <b>Settings</b> → <b>Environment Variables</b>, add
+        <code>DASHBOARD_PASSWORD</code> with a strong password, then redeploy. The dashboard stays locked until then.</p>
+    </div>
+  </form>
+</div>
+<script src="/app.js"></script>
 </body>
 </html>

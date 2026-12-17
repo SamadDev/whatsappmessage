@@ -2,83 +2,45 @@
 """
 WhatsApp Campaign Dashboard: design a message, manage leads, send, track results.
 
-Run:  python app.py      then open http://127.0.0.1:5050
-Without credentials in .env it runs in DEMO mode (nothing is really sent).
+Local:   python app.py      then open http://127.0.0.1:5050
+Vercel:  deployed as a Flask app (see README). Set DASHBOARD_PASSWORD and DATABASE_URL.
+
+Without WhatsApp credentials it runs in DEMO mode (nothing is really sent).
 """
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
-import sqlite3
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, session
 
+import db
 import wa_api
 from wa_api import normalize_phone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE, "dashboard.db")
+PUBLIC = os.path.join(BASE, "public")
 DAILY_LIMIT = int(os.getenv("WA_DAILY_LIMIT", "250"))
+PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
+STEP_SECONDS = 8  # each /step call sends for at most this long
 
-app = Flask(__name__, static_folder=os.path.join(BASE, "static"), static_url_path="/static")
-db_lock = threading.Lock()
+app = Flask(__name__, static_folder=PUBLIC, static_url_path="")
+app.secret_key = os.getenv("SECRET_KEY") or hashlib.sha256(("wa-dashboard:" + PASSWORD).encode()).hexdigest()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=db.ON_VERCEL,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
+)
 
-
-# ================================================================ database
-
-def connect():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def q(sql, args=(), one=False):
-    with db_lock, connect() as conn:
-        rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
-    return (rows[0] if rows else None) if one else rows
-
-
-def x(sql, args=()):
-    with db_lock, connect() as conn:
-        cur = conn.execute(sql, args)
-        conn.commit()
-        return cur.lastrowid
-
-
-def init_db():
-    with connect() as conn:
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS leads (
-            id INTEGER PRIMARY KEY,
-            phone TEXT UNIQUE NOT NULL,
-            name TEXT DEFAULT '',
-            tag TEXT DEFAULT '',
-            opted_in INTEGER DEFAULT 0,
-            opted_out INTEGER DEFAULT 0,
-            created TEXT
-        );
-        CREATE TABLE IF NOT EXISTS campaigns (
-            id INTEGER PRIMARY KEY,
-            template TEXT, language TEXT, created TEXT,
-            total INTEGER DEFAULT 0, sent INTEGER DEFAULT 0,
-            failed INTEGER DEFAULT 0, status TEXT, note TEXT DEFAULT '',
-            demo INTEGER DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY,
-            campaign_id INTEGER, phone TEXT, name TEXT,
-            status TEXT, detail TEXT, ts TEXT
-        );
-        CREATE TABLE IF NOT EXISTS demo_templates (
-            name TEXT, language TEXT, category TEXT, status TEXT, components TEXT,
-            PRIMARY KEY (name, language)
-        );
-        """)
+db.init()
+q, x, ins = db.query, db.execute, db.insert
 
 
 def now():
@@ -91,38 +53,88 @@ def demo_mode():
 
 def sent_last_24h():
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
-    row = q("SELECT COUNT(DISTINCT phone) AS n FROM messages WHERE status='sent' AND ts >= ?",
-            (since,), one=True)
-    return row["n"]
+    row = q("SELECT COUNT(DISTINCT phone) AS n FROM messages WHERE status='sent' AND ts >= ?", (since,), one=True)
+    return int(row["n"] or 0)
 
 
 def yes(v):
     return str(v or "").strip().lower() in {"yes", "y", "true", "1", "on"}
 
 
+def err(message, code=400, **extra):
+    return jsonify({"error": message, **extra}), code
+
+
+# ================================================================ login
+
+@app.before_request
+def guard():
+    if not request.path.startswith("/api/") or request.path in ("/api/session", "/api/login"):
+        return None
+    if db.ON_VERCEL and not PASSWORD:
+        return err("Set DASHBOARD_PASSWORD in Vercel → Settings → Environment Variables, then redeploy.", 503, setup=True)
+    if PASSWORD and not session.get("ok"):
+        return err("Please log in.", 401, login=True)
+    return None
+
+
+@app.get("/api/session")
+def get_session():
+    return jsonify({
+        "setup_needed": db.ON_VERCEL and not PASSWORD,
+        "auth_required": bool(PASSWORD),
+        "logged_in": bool(session.get("ok")) or not PASSWORD,
+    })
+
+
+@app.post("/api/login")
+def login():
+    given = str((request.get_json(silent=True) or {}).get("password", ""))
+    if PASSWORD and hmac.compare_digest(given.encode(), PASSWORD.encode()):
+        session.permanent = True
+        session["ok"] = True
+        return jsonify({"ok": True})
+    time.sleep(1)  # slow down guessing
+    return err("Wrong password.", 401)
+
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
 # ================================================================ pages
 
 @app.get("/")
 def index():
-    return send_from_directory(app.static_folder, "index.html")
+    return send_from_directory(PUBLIC, "index.html")
+
+
+def active_campaign():
+    row = q("SELECT id FROM campaigns WHERE status IN ('sending','paused') ORDER BY id DESC LIMIT 1", one=True)
+    return row["id"] if row else None
 
 
 @app.get("/api/status")
 def status():
     stats = q("""SELECT COUNT(*) AS total,
-                        SUM(opted_in=1 AND opted_out=0) AS reachable,
-                        SUM(opted_out=1) AS opted_out
+                        SUM(CASE WHEN opted_in=1 AND opted_out=0 THEN 1 ELSE 0 END) AS reachable,
+                        SUM(CASE WHEN opted_out=1 THEN 1 ELSE 0 END) AS opted_out
                  FROM leads""", one=True)
+    pid = wa_api.cfg()["phone_id"]
     return jsonify({
         "demo": demo_mode(),
+        "storage": db.STORAGE,
+        "auth": bool(PASSWORD),
         "can_manage_templates": wa_api.can_manage_templates(),
-        "phone_id": wa_api.cfg()["phone_id"][-4:].rjust(8, "•") if wa_api.cfg()["phone_id"] else "",
-        "leads": stats["total"] or 0,
-        "reachable": stats["reachable"] or 0,
-        "opted_out": stats["opted_out"] or 0,
+        "phone_id": ("••••" + pid[-4:]) if pid else "",
+        "leads": int(stats["total"] or 0),
+        "reachable": int(stats["reachable"] or 0),
+        "opted_out": int(stats["opted_out"] or 0),
         "sent_24h": sent_last_24h(),
         "daily_limit": DAILY_LIMIT,
-        "running": runner.current_id(),
+        "active": active_campaign(),
     })
 
 
@@ -141,7 +153,7 @@ def get_templates():
         try:
             return jsonify(wa_api.list_templates())
         except wa_api.WAError as e:
-            return jsonify({"error": e.message}), 400
+            return err(e.message)
     rows = q("SELECT * FROM demo_templates ORDER BY name")
     for r in rows:
         r["components"] = json.loads(r["components"])
@@ -162,7 +174,7 @@ def post_template():
     url = (d.get("url") or "").strip()
     samples = d.get("samples", {})
 
-    # ---- validation (mirrors Meta's main rules so you get errors before submitting)
+    # Mirrors Meta's main rules so you see errors before submitting.
     errors = []
     if not TEMPLATE_NAME_RE.match(name):
         errors.append("Name: lowercase letters, numbers and underscores only.")
@@ -183,13 +195,13 @@ def post_template():
         errors.append("The body can't start or end with a variable. Add text before/after it.")
     missing = [n for n in vars_ if not str(samples.get(str(n), "")).strip()]
     if missing:
-        errors.append(f"Give a sample value for variable(s): {', '.join('{{%d}}' % n for n in missing)}.")
+        errors.append("Give a sample value for variable(s): %s." % ", ".join("{{%d}}" % n for n in missing))
     if len(quick_replies) > 3:
         errors.append("At most 3 quick-reply buttons.")
     if url_text and not url.startswith("https://"):
         errors.append("Button link must start with https://")
     if errors:
-        return jsonify({"error": " ".join(errors)}), 400
+        return err(" ".join(errors))
 
     components = []
     if header:
@@ -211,9 +223,10 @@ def post_template():
             res = wa_api.create_template(name, category, language, components)
             return jsonify({"ok": True, "status": res.get("status", "PENDING")})
         except wa_api.WAError as e:
-            return jsonify({"error": e.message}), 400
+            return err(e.message)
 
-    x("INSERT OR REPLACE INTO demo_templates VALUES (?,?,?,?,?)",
+    x("DELETE FROM demo_templates WHERE name=? AND language=?", (name, language))
+    x("INSERT INTO demo_templates (name, language, category, status, components) VALUES (?,?,?,?,?)",
       (name, language, category, "APPROVED", json.dumps(components)))
     return jsonify({"ok": True, "status": "APPROVED (demo)"})
 
@@ -224,7 +237,7 @@ def del_template(name):
         try:
             wa_api.delete_template(name)
         except wa_api.WAError as e:
-            return jsonify({"error": e.message}), 400
+            return err(e.message)
     else:
         x("DELETE FROM demo_templates WHERE name=?", (name,))
     return jsonify({"ok": True})
@@ -234,14 +247,14 @@ def del_template(name):
 
 @app.get("/api/leads")
 def get_leads():
-    search = f"%{request.args.get('q', '').strip()}%"
+    search = "%" + request.args.get("q", "").strip().lower() + "%"
     tag = request.args.get("tag", "")
-    sql = "SELECT * FROM leads WHERE (phone LIKE ? OR name LIKE ? OR tag LIKE ?)"
+    sql = "SELECT * FROM leads WHERE (phone LIKE ? OR LOWER(name) LIKE ? OR LOWER(tag) LIKE ?)"
     args = [search, search, search]
     if tag:
         sql += " AND tag = ?"
         args.append(tag)
-    return jsonify(q(sql + " ORDER BY id DESC", args))
+    return jsonify(q(sql + " ORDER BY id DESC LIMIT 5000", args))
 
 
 @app.get("/api/tags")
@@ -256,7 +269,8 @@ def upsert_lead(phone, name, tag, opted_in):
     existing = q("SELECT id FROM leads WHERE phone=?", (phone,), one=True)
     if existing:
         x("""UPDATE leads SET name=COALESCE(NULLIF(?, ''), name), tag=COALESCE(NULLIF(?, ''), tag),
-             opted_in=MAX(opted_in, ?) WHERE id=?""", (name, tag, int(opted_in), existing["id"]))
+             opted_in=CASE WHEN ?=1 THEN 1 ELSE opted_in END WHERE id=?""",
+          (name, tag, int(opted_in), existing["id"]))
         return "updated"
     x("INSERT INTO leads (phone, name, tag, opted_in, created) VALUES (?,?,?,?,?)",
       (phone, name, tag, int(opted_in), now()))
@@ -269,7 +283,7 @@ def add_lead():
     res = upsert_lead(d.get("phone"), (d.get("name") or "").strip(),
                       (d.get("tag") or "").strip(), yes(d.get("opted_in")))
     if res == "invalid":
-        return jsonify({"error": "Invalid phone number. Use international format, e.g. +44 7700 900123."}), 400
+        return err("Invalid phone number. Use international format, e.g. +44 7700 900123.")
     return jsonify({"ok": True, "result": res})
 
 
@@ -288,7 +302,7 @@ def import_leads():
 
     lines = [l for l in raw.splitlines() if l.strip()]
     if not lines:
-        return jsonify({"error": "Nothing to import."}), 400
+        return err("Nothing to import.")
 
     first = [c.strip().lower() for c in next(csv.reader([lines[0]]))]
     counts = {"added": 0, "updated": 0, "invalid": 0}
@@ -316,10 +330,10 @@ def update_lead(lead_id):
     d = request.get_json(force=True)
     for field in ("name", "tag"):
         if field in d:
-            x(f"UPDATE leads SET {field}=? WHERE id=?", (str(d[field]).strip(), lead_id))
+            x("UPDATE leads SET %s=? WHERE id=?" % field, (str(d[field]).strip(), lead_id))
     for field in ("opted_in", "opted_out"):
         if field in d:
-            x(f"UPDATE leads SET {field}=? WHERE id=?", (int(bool(d[field])), lead_id))
+            x("UPDATE leads SET %s=? WHERE id=?" % field, (int(bool(d[field])), lead_id))
     return jsonify({"ok": True})
 
 
@@ -332,13 +346,6 @@ def delete_leads():
 
 
 # ================================================================ campaigns
-
-def template_body(components):
-    for c in components or []:
-        if c.get("type", "").upper() == "BODY":
-            return c.get("text", "")
-    return ""
-
 
 def resolve_var(mapping, lead):
     src, val = mapping.get("source", "text"), mapping.get("value", "")
@@ -359,18 +366,19 @@ def pick_audience(d):
     aud = d.get("audience", "all")
     if aud == "selected":
         ids = [int(i) for i in d.get("lead_ids", [])]
-        leads = [q("SELECT * FROM leads WHERE id=?", (i,), one=True) for i in ids]
-        leads = [l for l in leads if l]
+        leads = [l for l in (q("SELECT * FROM leads WHERE id=?", (i,), one=True) for i in ids) if l]
     elif aud == "tag":
         leads = q("SELECT * FROM leads WHERE tag=?", (d.get("tag", ""),))
     else:
-        leads = q("SELECT * FROM leads")
+        leads = q("SELECT * FROM leads ORDER BY id")
 
     already = set()
     if d.get("skip_already", True):
+        # In demo mode simulated sends count too; once live, only real sends do.
+        counted = "('sent','queued','sending','simulated')" if demo_mode() else "('sent','queued','sending')"
         already = {r["phone"] for r in q(
-            """SELECT m.phone FROM messages m JOIN campaigns c ON c.id = m.campaign_id
-               WHERE c.template=? AND m.status='sent'""", (d.get("template"),))}
+            """SELECT DISTINCT m.phone FROM messages m JOIN campaigns c ON c.id = m.campaign_id
+               WHERE c.template=? AND m.status IN """ + counted, (d.get("template"),))}
 
     skipped = {"not opted in": 0, "opted out": 0, "already received this message": 0}
     out = []
@@ -397,110 +405,118 @@ def preview_campaign():
         for i, m in enumerate(d.get("mapping", []), start=1):
             text = text.replace("{{%d}}" % i, resolve_var(m, l))
         samples.append({"phone": "+" + l["phone"], "name": l["name"], "text": text})
-    remaining = max(DAILY_LIMIT - sent_last_24h(), 0)
     return jsonify({"count": len(leads), "skipped": skipped, "samples": samples,
-                    "daily_remaining": remaining, "demo": demo_mode()})
-
-
-class Runner:
-    """Sends one campaign at a time on a background thread."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.cid = None
-        self.stop_flag = threading.Event()
-
-    def current_id(self):
-        return self.cid
-
-    def start(self, cid, d, leads):
-        with self.lock:
-            if self.cid:
-                return False
-            self.cid = cid
-            self.stop_flag.clear()
-        threading.Thread(target=self._run, args=(cid, d, leads), daemon=True).start()
-        return True
-
-    def stop(self):
-        self.stop_flag.set()
-
-    def _run(self, cid, d, leads):
-        demo = demo_mode()
-        rate = min(max(float(d.get("rate", 5)), 0.2), 20)
-        delay = 1.0 / rate
-        mapping = d.get("mapping", [])
-        sent = failed = 0
-        final, note = "done", ""
-        try:
-            for lead in leads:
-                if self.stop_flag.is_set():
-                    final, note = "stopped", "Stopped by you."
-                    break
-                if not demo and sent_last_24h() >= DAILY_LIMIT:
-                    final, note = "paused", f"Daily limit of {DAILY_LIMIT} reached. Send again tomorrow; already-sent leads are skipped."
-                    break
-                # skip anyone who opted out while the campaign was running
-                fresh = q("SELECT opted_out FROM leads WHERE id=?", (lead["id"],), one=True)
-                if not fresh or fresh["opted_out"]:
-                    continue
-
-                params = [resolve_var(m, lead) for m in mapping]
-                if demo:
-                    time.sleep(min(delay, 0.4))
-                    status, detail = "simulated", "demo mode: not really sent"
-                else:
-                    status, code, detail = wa_api.send_template(
-                        lead["phone"], d["template"], d["language"], params)
-                    if status == "sent":
-                        detail = code
-                    elif status == "stop":
-                        x("INSERT INTO messages (campaign_id, phone, name, status, detail, ts) VALUES (?,?,?,?,?,?)",
-                          (cid, lead["phone"], lead["name"], "failed", f"{code}: {detail}", now()))
-                        failed += 1
-                        final, note = "stopped", f"WhatsApp asked us to stop: {detail}"
-                        break
-                    else:
-                        detail = f"{code}: {detail}"
-
-                x("INSERT INTO messages (campaign_id, phone, name, status, detail, ts) VALUES (?,?,?,?,?,?)",
-                  (cid, lead["phone"], lead["name"], status, str(detail or ""), now()))
-                if status in ("sent", "simulated"):
-                    sent += 1
-                else:
-                    failed += 1
-                x("UPDATE campaigns SET sent=?, failed=? WHERE id=?", (sent, failed, cid))
-                if not demo:
-                    time.sleep(delay)
-        except Exception as e:  # keep the dashboard alive whatever happens
-            final, note = "error", str(e)
-        finally:
-            x("UPDATE campaigns SET sent=?, failed=?, status=?, note=? WHERE id=?",
-              (sent, failed, final, note, cid))
-            with self.lock:
-                self.cid = None
-
-
-runner = Runner()
+                    "daily_remaining": max(DAILY_LIMIT - sent_last_24h(), 0), "demo": demo_mode()})
 
 
 @app.post("/api/campaigns")
 def start_campaign():
+    """Creates a campaign and queues one message per lead. The page then calls /step to send."""
     d = request.get_json(force=True)
     if not d.get("template"):
-        return jsonify({"error": "Choose a message template first."}), 400
-    if runner.current_id():
-        return jsonify({"error": "A campaign is already sending. Wait for it or stop it."}), 409
+        return err("Choose a message template first.")
+    busy = active_campaign()
+    if busy:
+        return err("Campaign #%d is still active. Continue or stop it first (see Live progress)." % busy, 409)
     leads, _ = pick_audience(d)
     limit = int(d.get("limit") or 0)
     if limit:
         leads = leads[:limit]
     if not leads:
-        return jsonify({"error": "No leads to send to (check opt-in status and audience)."}), 400
-    cid = x("INSERT INTO campaigns (template, language, created, total, status, demo) VALUES (?,?,?,?,?,?)",
-            (d["template"], d.get("language", "en_US"), now(), len(leads), "sending", int(demo_mode())))
-    runner.start(cid, d, leads)
+        return err("No leads to send to (check opt-in status and audience).")
+    rate = min(max(float(d.get("rate") or 5), 0.2), 20)
+    cid = ins("INSERT INTO campaigns (template, language, created, total, status, demo, rate) VALUES (?,?,?,?,?,?,?)",
+              (d["template"], d.get("language", "en_US"), now(), len(leads), "sending", int(demo_mode()), rate))
+    mapping = d.get("mapping", [])
+    for l in leads:
+        params = [resolve_var(m, l) for m in mapping]
+        x("INSERT INTO messages (campaign_id, lead_id, phone, name, params, status, ts) VALUES (?,?,?,?,?,?,?)",
+          (cid, l["id"], l["phone"], l["name"], json.dumps(params), "queued", now()))
     return jsonify({"ok": True, "id": cid, "total": len(leads)})
+
+
+def campaign_view(cid):
+    c = q("SELECT * FROM campaigns WHERE id=?", (cid,), one=True)
+    if not c:
+        return None
+    counts = {r["status"]: int(r["n"]) for r in q(
+        "SELECT status, COUNT(*) AS n FROM messages WHERE campaign_id=? GROUP BY status", (cid,))}
+    c["queued"] = counts.get("queued", 0) + counts.get("sending", 0)
+    c["sent"] = counts.get("sent", 0) + counts.get("simulated", 0)
+    c["failed"] = counts.get("failed", 0)
+    c["messages"] = q("SELECT id, phone, name, status, detail, ts FROM messages "
+                      "WHERE campaign_id=? AND status NOT IN ('queued') ORDER BY id DESC LIMIT 500", (cid,))
+    return c
+
+
+def finish(cid, status, note=""):
+    c = campaign_view(cid)
+    x("UPDATE campaigns SET status=?, note=?, sent=?, failed=? WHERE id=?",
+      (status, note, c["sent"], c["failed"], cid))
+
+
+@app.post("/api/campaigns/<int:cid>/step")
+def step_campaign(cid):
+    """Sends queued messages for up to STEP_SECONDS, then returns progress."""
+    c = q("SELECT * FROM campaigns WHERE id=?", (cid,), one=True)
+    if not c:
+        return err("not found", 404)
+    demo = demo_mode()
+    delay = 1.0 / float(c["rate"] or 5)
+    started = time.time()
+
+    while c["status"] == "sending" and time.time() - started < STEP_SECONDS:
+        if not demo and sent_last_24h() >= DAILY_LIMIT:
+            finish(cid, "paused", "Daily limit of %d reached. Press Resume tomorrow to send the rest." % DAILY_LIMIT)
+            break
+        m = q("SELECT * FROM messages WHERE campaign_id=? AND status='queued' ORDER BY id LIMIT 1", (cid,), one=True)
+        if not m:
+            finish(cid, "done")
+            break
+        # Claim the message so two open tabs never send it twice.
+        if x("UPDATE messages SET status='sending' WHERE id=? AND status='queued'", (m["id"],)) != 1:
+            continue
+
+        lead = q("SELECT opted_out FROM leads WHERE phone=?", (m["phone"],), one=True)
+        if lead and lead["opted_out"]:
+            x("UPDATE messages SET status='skipped', detail='opted out', ts=? WHERE id=?", (now(), m["id"]))
+            continue
+
+        if demo:
+            time.sleep(0.25)
+            status, detail = "simulated", "demo mode: not really sent"
+        else:
+            status, code, detail = wa_api.send_template(
+                m["phone"], c["template"], c["language"], json.loads(m["params"] or "[]"))
+            detail = str(code) if status == "sent" else "%s: %s" % (code, detail)
+
+        if status == "stop":
+            x("UPDATE messages SET status='failed', detail=?, ts=? WHERE id=?", (detail, now(), m["id"]))
+            x("UPDATE messages SET status='cancelled' WHERE campaign_id=? AND status='queued'", (cid,))
+            finish(cid, "stopped", "WhatsApp asked us to stop: " + detail)
+            break
+        x("UPDATE messages SET status=?, detail=?, ts=? WHERE id=?", (status, detail, now(), m["id"]))
+
+        c = q("SELECT * FROM campaigns WHERE id=?", (cid,), one=True)  # notices Stop pressed meanwhile
+        if not demo:
+            time.sleep(delay)
+
+    view = campaign_view(cid)
+    x("UPDATE campaigns SET sent=?, failed=? WHERE id=?", (view["sent"], view["failed"], cid))
+    return jsonify(view)
+
+
+@app.post("/api/campaigns/<int:cid>/resume")
+def resume_campaign(cid):
+    x("UPDATE campaigns SET status='sending', note='' WHERE id=? AND status='paused'", (cid,))
+    return jsonify(campaign_view(cid))
+
+
+@app.post("/api/campaigns/<int:cid>/stop")
+def stop_campaign(cid):
+    x("UPDATE messages SET status='cancelled' WHERE campaign_id=? AND status='queued'", (cid,))
+    finish(cid, "stopped", "Stopped by you.")
+    return jsonify(campaign_view(cid))
 
 
 @app.get("/api/campaigns")
@@ -510,23 +526,12 @@ def list_campaigns():
 
 @app.get("/api/campaigns/<int:cid>")
 def get_campaign(cid):
-    c = q("SELECT * FROM campaigns WHERE id=?", (cid,), one=True)
-    if not c:
-        return jsonify({"error": "not found"}), 404
-    c["messages"] = q("SELECT * FROM messages WHERE campaign_id=? ORDER BY id DESC", (cid,))
-    return jsonify(c)
+    c = campaign_view(cid)
+    return jsonify(c) if c else err("not found", 404)
 
-
-@app.post("/api/campaigns/<int:cid>/stop")
-def stop_campaign(cid):
-    if runner.current_id() == cid:
-        runner.stop()
-    return jsonify({"ok": True})
-
-
-init_db()
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5050"))
-    print(f"\n  WhatsApp dashboard: http://127.0.0.1:{port}   ({'DEMO mode' if demo_mode() else 'LIVE'})\n")
+    print("\n  WhatsApp dashboard: http://127.0.0.1:%d   (%s, storage: %s)\n"
+          % (port, "DEMO mode" if demo_mode() else "LIVE", db.STORAGE))
     app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

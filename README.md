@@ -22,7 +22,29 @@ Fill in `.env` (see setup below) to send for real.
 | **3. Send** | Pick an approved message, choose what fills each `{{n}}` (for example the lead's first name), and choose the audience: all leads, one list or selected leads. Click **Check recipients** to see who gets it, then send. Progress shows live and you can stop at any time. |
 | **History** | Every campaign, with the result for each lead. |
 
-Data is stored locally in `dashboard.db` (SQLite).
+Data is stored locally in `dashboard.db` (SQLite), or in Postgres when `DATABASE_URL` is set.
+
+## Hosting on Vercel
+
+The project deploys to Vercel as-is (Flask is detected from `app.py`). After the first deploy, open the
+project on vercel.com and do the following:
+
+1. **Password (required):** go to **Settings → Environment Variables** and add `DASHBOARD_PASSWORD`.
+   The dashboard stays locked until it is set.
+2. **Database (required to keep your data):** go to **Storage → Create Database → Neon (Postgres)** and connect
+   it to the project. This sets `DATABASE_URL`. Without it, data is kept only temporarily and is lost on restart.
+3. **WhatsApp (to send for real):** add `WA_ACCESS_TOKEN`, `WA_PHONE_NUMBER_ID`, `WA_BUSINESS_ACCOUNT_ID`
+   and optionally `WA_DAILY_LIMIT`.
+4. **Redeploy** (Deployments → ⋯ → Redeploy) so the new variables take effect.
+
+To redeploy from your computer: `vercel --prod`. To deploy automatically on every `git push`, connect
+the GitHub repo under **Settings → Git**.
+
+**Keep the tab open while a campaign sends.** Vercel stops the server after each request, so the page sends
+messages in short batches. If you close it, the campaign pauses. Open **Send** and press **Continue sending**.
+
+GitHub Pages can't host this project: it only serves static files, and the dashboard needs a server to keep
+your WhatsApp token secret and store your leads.
 
 ## Command-line sender
 
