@@ -495,6 +495,36 @@ function msgLine(m) {
     <span class="pill ${pill}">${esc(m.status)}</span>${m.status === "failed" ? `<span class="muted small">${esc(m.detail)}</span>` : ""}</div>`;
 }
 
+// ===================================================================== setup check & test send
+$("#checkBtn").addEventListener("click", async () => {
+  const out = $("#checkOut");
+  out.innerHTML = '<span class="muted">Checking…</span>';
+  try {
+    const r = await api("/api/setup-check");
+    const lines = [];
+    if (r.missing.length) lines.push(`<div class="msg err">Missing: ${r.missing.map(esc).join(", ")}</div>`);
+    if (r.phone) lines.push(`<div class="msg ok">✓ Connected: ${esc(r.phone.verified_name || "")} ${esc(r.phone.display_phone_number || "")}
+      · quality ${esc(r.phone.quality_rating || "?")} · limit ${esc(r.phone.messaging_limit_tier || "?")}</div>`);
+    if (r.templates) lines.push(`<div class="msg ok">✓ Templates: ${Object.entries(r.templates).map(([k, n]) => `${n} ${esc(k)}`).join(", ") || "none yet"}</div>`);
+    r.errors.forEach((e) => lines.push(`<div class="msg err">✗ ${esc(e)}</div>`));
+    if (r.demo && !r.errors.length) lines.push('<div class="muted">Demo mode: nothing to check until the credentials are added.</div>');
+    out.innerHTML = lines.join("");
+  } catch (e) { out.innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+});
+
+$("#testBtn").addEventListener("click", async () => {
+  const msg = $("#testMsg");
+  if (!sendTpl) return setMsg(msg, "Choose an approved message on the left first.", false);
+  const p = tplParts(sendTpl);
+  const params = vars(p.body).map((n) => $(`#mapBox input[data-v="${n}"]`).value || "test");
+  $("#testBtn").disabled = true;
+  try {
+    const r = await api("/api/test-send", { json: { phone: $("#testPhone").value, template: sendTpl.name, language: sendTpl.language, params } });
+    setMsg(msg, "✓ " + r.note, true);
+  } catch (e) { setMsg(msg, "✗ " + e.message, false); }
+  finally { $("#testBtn").disabled = false; }
+});
+
 // ===================================================================== history
 function campStatusPill(s) {
   const cls = { done: "green", sending: "blue", paused: "amber", stopped: "red", error: "red" }[s] || "gray";

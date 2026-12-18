@@ -147,8 +147,18 @@ def body_variables(text):
     return sorted({int(n) for n in re.findall(r"\{\{(\d+)\}\}", text or "")})
 
 
+def need_waba():
+    """Live mode without a business account ID can't use templates: say so instead of faking it."""
+    if not demo_mode() and not wa_api.can_manage_templates():
+        return err("Add WA_BUSINESS_ACCOUNT_ID (WhatsApp → API Setup in the Meta developer dashboard) "
+                   "so the dashboard can list and create your message templates.")
+    return None
+
+
 @app.get("/api/templates")
 def get_templates():
+    if need_waba():
+        return need_waba()
     if wa_api.can_manage_templates():
         try:
             return jsonify(wa_api.list_templates())
@@ -202,6 +212,8 @@ def post_template():
         errors.append("Button link must start with https://")
     if errors:
         return err(" ".join(errors))
+    if need_waba():
+        return need_waba()
 
     components = []
     if header:
@@ -233,6 +245,8 @@ def post_template():
 
 @app.delete("/api/templates/<name>")
 def del_template(name):
+    if need_waba():
+        return need_waba()
     if wa_api.can_manage_templates():
         try:
             wa_api.delete_template(name)
@@ -241,6 +255,48 @@ def del_template(name):
     else:
         x("DELETE FROM demo_templates WHERE name=?", (name,))
     return jsonify({"ok": True})
+
+
+# ================================================================ setup check & test send
+
+@app.get("/api/setup-check")
+def setup_check():
+    """Verifies the WhatsApp credentials without ever returning them."""
+    out = {"demo": demo_mode(), "missing": wa_api.missing_vars(), "phone": None, "templates": None, "errors": []}
+    if wa_api.is_configured():
+        try:
+            out["phone"] = wa_api.phone_info()
+        except wa_api.WAError as e:
+            out["errors"].append("Phone number check failed: " + e.message)
+    if wa_api.can_manage_templates():
+        try:
+            tpls = wa_api.list_templates()
+            counts = {}
+            for t in tpls:
+                counts[t.get("status", "?")] = counts.get(t.get("status", "?"), 0) + 1
+            out["templates"] = counts
+        except wa_api.WAError as e:
+            out["errors"].append("Template list failed: " + e.message)
+    return jsonify(out)
+
+
+@app.post("/api/test-send")
+def test_send():
+    """Sends one template message to one number, to verify the setup before a campaign."""
+    d = request.get_json(force=True)
+    if demo_mode():
+        return err("Demo mode: add %s first." % " and ".join(wa_api.missing_vars()[:2] or ["your credentials"]))
+    phone = normalize_phone(d.get("phone"))
+    if not phone:
+        return err("Invalid phone number. Use international format with country code, e.g. +44 7700 900123.")
+    if not d.get("template"):
+        return err("Choose an approved template first.")
+    params = [str(p) for p in d.get("params", [])]
+    status, code, detail = wa_api.send_template(phone, d["template"], d.get("language", "en_US"), params)
+    if status == "sent":
+        return jsonify({"ok": True, "message_id": code,
+                        "note": "Accepted by WhatsApp. Check the phone: it should arrive within seconds."})
+    return err(detail, 400, meta_code=code)
 
 
 # ================================================================ leads

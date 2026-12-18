@@ -72,6 +72,15 @@ pip install -r requirements.txt
 cp .env.example .env          # then fill in token, phone number ID, business account ID
 ```
 
+## Test your setup before a campaign
+
+- **Dashboard:** open **3. Send** → **Test your setup** → **Check connection**, then **Send test message** to your own number.
+- **Command line:** `python test_send.py --check` (checks credentials only), or
+  `python test_send.py +447700900123 --template hello_world --lang en_US`
+  (add `--param Alice --param 20%` for templates with `{{1}}`, `{{2}}`).
+
+While your Meta app is in test mode, you can only message numbers added under WhatsApp → API Setup → "To".
+
 ## 3. Prepare contacts (command line)
 
 `contacts.csv` (see `contacts.example.csv`):

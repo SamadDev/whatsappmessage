@@ -210,6 +210,17 @@
           <h2>Live progress</h2>
           <div id="progress" class="muted">No campaign sending right now.</div>
         </div>
+        <div class="card">
+          <h2>Test your setup</h2>
+          <p class="muted small">Check the connection to WhatsApp, then send the message chosen on the left to one number
+            (yours) before you run a campaign. While your Meta app is in test mode, the number must be in the
+            allowed list under WhatsApp → API Setup → "To".</p>
+          <button class="ghost" id="checkBtn">Check connection</button>
+          <div id="checkOut" class="small" style="margin-top:10px"></div>
+          <label style="margin-top:12px">Your WhatsApp number<input id="testPhone" placeholder="+44 7700 900123" autocomplete="tel"></label>
+          <div class="actions"><button class="primary" id="testBtn">Send test message</button></div>
+          <div id="testMsg" class="msg" style="margin-top:8px"></div>
+        </div>
       </div>
     </div>
   </section>
