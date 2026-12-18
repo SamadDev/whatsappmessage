@@ -5,3 +5,5 @@ contacts.csv
 .venv/
 __pycache__/
 dashboard.db
+.vercel
+.env*
